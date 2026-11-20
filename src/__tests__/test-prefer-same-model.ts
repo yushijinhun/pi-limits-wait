@@ -81,10 +81,12 @@ const ctx = {
   },
 } as unknown as ExtensionContext;
 const setCurrent = (next: Model<Api>) => { (ctx as unknown as { model: Model<Api> }).model = next; };
+// Like Pi, each request sends the current thinking level, which only setThinkingLevel changes.
+let piThinking: ModelThinkingLevel = "medium";
 const thinking: ModelThinkingLevel[] = [];
 state.extensionApi = {
   setModel: async (next: Model<Api>) => { setCurrent(next); return true; },
-  setThinkingLevel: (level: ModelThinkingLevel) => { thinking.push(level); },
+  setThinkingLevel: (level: ModelThinkingLevel) => { piThinking = level; thinking.push(level); },
 } as unknown as typeof state.extensionApi;
 
 const limited = new Set<string>();
@@ -99,7 +101,8 @@ const requestContext: Context = { systemPrompt: "", messages: [] };
 const request = async (prefer: unknown) => {
   writeSettings(prefer);
   calls = [];
-  const stream = streamWithLimitsRetry({} as ModelRuntime, delegate, ctx.model!, requestContext);
+  const reasoning = piThinking === "off" ? undefined : piThinking;
+  const stream = streamWithLimitsRetry({} as ModelRuntime, delegate, ctx.model!, requestContext, { reasoning });
   for await (const _event of stream) { /* drain */ }
   return calls.join(",");
 };
@@ -107,7 +110,7 @@ const reset = () => {
   __configureFallbackModelsForTests([], ctx);
   __setProbeIntervalForTests(0);
   state.primaryModel = primary;
-  state.primaryThinkingLevel = "medium";
+  piThinking = "medium";
   setCurrent(primary);
   limited.clear();
   thinking.length = 0;
@@ -120,7 +123,7 @@ try {
 
   reset();
   limited.add("a/sonnet");
-  ok("the startup model and reasoning are kept on a provider that has it",
+  ok("the startup model and the request's thinking level are kept on a provider that has it",
     await request(true) === "a/sonnet:medium,b/sonnet:medium" && key(ctx.model!) === "b/sonnet" && thinking.at(-1) === "medium");
   ok("the order lists each same-model alternative before its provider's fallback",
     candidateOrder(primary).map((entry) => key(entry.model)).join(",") === "a/sonnet,b/sonnet,b/opus,c/gpt,d/sonnet,d/opus");
@@ -135,8 +138,14 @@ try {
     await request(true) === "b/opus:high,c/gpt:high" && key(ctx.model!) === "c/gpt");
 
   limited.add("c/gpt");
-  ok("jumping to another provider with the startup model restores model and reasoning",
-    await request(true) === "c/gpt:high,d/sonnet:medium" && key(ctx.model!) === "d/sonnet" && thinking.at(-1) === "medium");
+  ok("a later request returns to the startup model at the thinking level Pi kept from the fallback",
+    await request(true) === "c/gpt:high,d/sonnet:high" && key(ctx.model!) === "d/sonnet" && thinking.at(-1) === "high");
+
+  reset();
+  for (const limitedKey of ["a/sonnet", "b/sonnet", "b/opus", "c/gpt"]) limited.add(limitedKey);
+  ok("within one request, moving on to a provider with the startup model restores the request's level",
+    await request(true) === "a/sonnet:medium,b/sonnet:medium,b/opus:high,c/gpt:high,d/sonnet:medium"
+      && key(ctx.model!) === "d/sonnet" && thinking.at(-1) === "medium");
 
   reset();
   notes.length = 0;

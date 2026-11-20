@@ -251,7 +251,7 @@ Each `fallback-models` entry supports:
 
 - `provider` — required. The Pi provider name, for example `anthropic`, `openai`, `google`, etc.
 - `modelname` — required. The model id/name as Pi knows it.
-- `reasoning effort` — optional. One of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. If omitted, Pi's current/default reasoning level is used.
+- `reasoning effort` — optional. One of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. If omitted, the model uses the thinking level Pi sent with the request, including `off`.
 - `weekly-limit-reserve` — optional. The share of this model's weekly subscription limit to keep unused, as a percentage string such as `"40%"` (bare numbers are rejected with a warning). With `"40%"` the model is used until only 40% of its weekly limit is left (60% used). The extension then treats it as unavailable until the weekly limit resets and more than 40% is left again. The request that reported the usage still completes; later requests move to the next fallback. If no other model is usable, the extension waits for the reset like a rate limit, using reason `weekly-budget`. A `⛔ Weekly limit reserve reached on …` warning, and the final error if it gives up, show the usage, the setting and the reset time, so this is never confused with a provider rate limit. To apply it to the startup model, list that model in `fallback-models`.
 - `release-reserve-before-reset` — optional, used together with `weekly-limit-reserve`. Hours as a string such as `"5h"` or `"1.5h"` (up to `168h`; other units are rejected with a warning). Within this time before the weekly reset, the reserve no longer applies and the model is used again, because the unused reserve would be lost at the reset anyway. With `"40%"` and `"5h"`, a model that reached its reserve is skipped until 5 hours before the reset and then used normally. It has no effect when the provider does not report the reset time.
 
@@ -260,18 +260,18 @@ Each `fallback-models` entry supports:
 Top-level settings keys:
 
 - `probe-interval-seconds` — optional. How often a higher-priority model with an estimated limit/freeze is silently re-probed. Explicit provider retry/reset deadlines are never probed early. Default `60`, `0` disables probing. `PI_LIMITS_WAIT_PROBE_INTERVAL` overrides it. Both sources accept only safe non-negative integers (numeric strings are also accepted); values above 2147483 seconds are capped. Invalid file values use the default, and invalid environment values use the file value or default.
-- `prefer-the-same-model` — optional, `true` or `false` (default `false`). It is a top-level key next to `fallback-models`, not an entry inside the list. When `true`, each fallback first tries the model the chat started with, if the fallback's provider offers it. The extension then uses the configured fallback model only when that provider does not have the startup model, has no auth for it, or the startup model is limited there. The startup model keeps its reasoning level. If the same model is also listed in `fallback-models`, the listed entry's settings apply instead.
+- `prefer-the-same-model` — optional, `true` or `false` (default `false`). It is a top-level key next to `fallback-models`, not an entry inside the list. When `true`, each fallback first tries the model the chat started with, if the fallback's provider offers it. The extension then uses the configured fallback model only when that provider does not have the startup model, has no auth for it, or the startup model is limited there. Like other models without `reasoning effort`, the startup model uses the thinking level Pi sent with the request. If the same model is also listed in `fallback-models`, the listed entry's settings apply instead.
 
-  Example: the chat starts on `anthropic/claude-sonnet-4-5` with `medium` reasoning, and the list is `anthropic-alex/claude-opus-4-5` (high), `openai/gpt-5.1-codex` (high), `anthropic-work/claude-opus-4-5` (high). With the setting on, the effective order is:
+  Example: the chat starts on `anthropic/claude-sonnet-4-5` with `medium` reasoning, and the list is `anthropic-alex/claude-opus-4-5` (high), `openai/gpt-5.1-codex` (high), `anthropic-work/claude-opus-4-5` (high). With the setting on, a request sent at `medium` tries, in order:
 
   1. `anthropic/claude-sonnet-4-5` (medium), the startup model
   2. `anthropic-alex/claude-sonnet-4-5` (medium), the startup model on the first fallback's provider
   3. `anthropic-alex/claude-opus-4-5` (high), used only if Sonnet is unavailable on `anthropic-alex`
   4. `openai/gpt-5.1-codex` (high). OpenAI has no Sonnet, so the configured model is used.
-  5. `anthropic-work/claude-sonnet-4-5` (medium). When the work moves on from OpenAI to a provider that has Sonnet, Sonnet and `medium` come back.
+  5. `anthropic-work/claude-sonnet-4-5` (medium). When the request moves on from OpenAI to a provider that has Sonnet, Sonnet and the request's `medium` level come back.
   6. `anthropic-work/claude-opus-4-5` (high)
 
-  The startup model is the one Pi started with or the one you last chose with `/model`. Its reasoning level is the level in effect at that time. Switching to a fallback with a different reasoning level does not change it.
+  The startup model is the one Pi started with or the one you last chose with `/model`. After Pi switches to a fallback with its own `reasoning effort`, Pi keeps that level, so later requests send it and models without `reasoning effort` use it too.
 
 Fallback priority and manual selection:
 
