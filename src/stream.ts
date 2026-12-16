@@ -98,10 +98,23 @@ function isExplicitAbortErrorEvent(event: AssistantMessageEvent, signal?: AbortS
   return event.reason === "aborted" || event.error.stopReason === "aborted";
 }
 
-function responseErrorMessage(response: ProviderResponse): string {
-  const headers = new Headers(response.headers);
-  const waitMs = retryAfterHeaderMs(headers);
-  return `HTTP ${response.status}${waitMs !== undefined ? ` retry-after-ms ${waitMs}` : ""}`;
+/** What a failed provider HTTP response says about retrying. */
+interface HttpFailure {
+  /** `HTTP <status>`, plus the provider's retry timing when it sent one. */
+  summary: string;
+  /**
+   * The response carried `x-should-retry: false`, the header with which a
+   * provider or gateway marks a failure that repeating the request cannot fix.
+   */
+  noRetry: boolean;
+}
+
+function httpFailure(status: number, headers: Headers | undefined): HttpFailure {
+  const waitMs = headers ? retryAfterHeaderMs(headers) : undefined;
+  return {
+    summary: `HTTP ${status}${waitMs !== undefined ? ` retry-after-ms ${waitMs}` : ""}`,
+    noRetry: headers?.get("x-should-retry")?.trim().toLowerCase() === "false",
+  };
 }
 
 function responseFingerprint(response: ProviderResponse): string {
@@ -120,7 +133,7 @@ function enrichError(errorMessage: string, observed: string | undefined): string
   return `${observed}; Error: ${errorMessage}`;
 }
 
-function errorHttpMetadata(error: unknown): string | undefined {
+function errorHttpMetadata(error: unknown): HttpFailure | undefined {
   let current = error;
   const seen = new Set<unknown>();
   while (current && typeof current === "object" && !seen.has(current)) {
@@ -134,8 +147,7 @@ function errorHttpMetadata(error: unknown): string | undefined {
           headers = new Headers(record.headers as Record<string, string>);
         }
       } catch { /* malformed SDK headers */ }
-      const waitMs = headers ? retryAfterHeaderMs(headers) : undefined;
-      return `HTTP ${record.status}${waitMs !== undefined ? ` retry-after-ms ${waitMs}` : ""}`;
+      return httpFailure(record.status, headers);
     }
     current = record.cause;
   }
@@ -343,7 +355,7 @@ export function streamWithLimitsRetry(
       let retryableErrorMessage = "";
       let retryableEvent: AssistantMessageEvent | undefined;
       let nonRetryableError: { message: string; event?: AssistantMessageEvent } | undefined;
-      let observedHttpError: string | undefined;
+      let observedHttpError: HttpFailure | undefined;
       let providerPayloadReady = false;
       let providerRequestUrl: string | undefined;
       let nextObservedResponseId = 0;
@@ -402,7 +414,7 @@ export function streamWithLimitsRetry(
         }
 
         if (response.status >= 400) {
-          observedHttpError = responseErrorMessage(response);
+          observedHttpError = httpFailure(response.status, new Headers(response.headers));
         } else {
           // A later canonical success supersedes hidden retry failures; never
           // use stale status metadata to classify a stream/parsing error.
@@ -434,7 +446,7 @@ export function streamWithLimitsRetry(
             fingerprint: responseFingerprint(observed),
             response: observed,
           });
-          if (!response.ok) observedHttpError = responseErrorMessage(observed);
+          if (!response.ok) observedHttpError = httpFailure(response.status, response.headers);
         }, async () => {
           if (signal?.aborted) {
             pushAbort("Operation aborted before provider invocation.");
@@ -453,7 +465,7 @@ export function streamWithLimitsRetry(
 
             if (!committed) {
               if (event.type === "error") {
-                const errMsg = enrichError(event.error.errorMessage ?? "", observedHttpError);
+                const errMsg = enrichError(event.error.errorMessage ?? "", observedHttpError?.summary);
                 if (isExplicitAbortErrorEvent(event, signal)) {
                   if (buffer.length > 0) flush(buffer);
                   pushAbort(errMsg || "Operation aborted");
@@ -580,7 +592,8 @@ export function streamWithLimitsRetry(
             err = responseError;
           }
         }
-        const errMsg = enrichError(errorMessageWithCauses(err), observedHttpError ?? errorHttpMetadata(err));
+        observedHttpError ??= errorHttpMetadata(err);
+        const errMsg = enrichError(errorMessageWithCauses(err), observedHttpError?.summary);
         const explicitlyAborted = Boolean(signal?.aborted);
         const error = freshMessage(attempt.model);
         error.stopReason = "error";
@@ -679,7 +692,11 @@ export function streamWithLimitsRetry(
           const key = modelKey(attempt.model);
           const attempts = (nonRetryableAttempts.get(key) ?? 0) + 1;
           nonRetryableAttempts.set(key, attempts);
-          if (!probe && state.waitingEnabled && attempts < state.nonRetryableMaxAttempts) {
+          // The provider's own "do not retry" spends the whole budget at once.
+          // Only this unclassified path honors it: a status code alone never
+          // stops retries, and classified waits keep their own handling.
+          const retryAllowed = !observedHttpError?.noRetry && attempts < state.nonRetryableMaxAttempts;
+          if (!probe && state.waitingEnabled && retryAllowed) {
             notifyRetryingAfterError(attempt.model, state.nonRetryableRetryDelayMs, failureMessage);
             retryPeriod?.beginRetry(failureMessage);
             const wait = await managedWait("retry", state.nonRetryableRetryDelayMs, failureMessage, {

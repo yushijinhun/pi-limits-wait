@@ -895,6 +895,86 @@ for (const status of [400, 403] as const) {
   ok(`HTTP ${status} remains retry-all eligible`, attempts === 2 && events.at(-1)?.type === "done", `attempts=${attempts}`);
   release();
 }
+
+// `x-should-retry: false` is the provider's own verdict on the failed response.
+// It ends retries of an unclassified error and changes nothing else.
+for (const [label, status, headers, failure, expectedAttempts] of [
+  ["x-should-retry: false stops unclassified retries", 401, { "x-should-retry": "false" }, "credentials expired (401)", 1],
+  ["x-should-retry is read case-insensitively", 403, { "X-Should-Retry": "False" }, "HTTP 403 persistent", 1],
+  ["x-should-retry: true keeps unclassified retries", 403, { "x-should-retry": "true" }, "HTTP 403 persistent", 2],
+  ["a rate limit still waits despite x-should-retry: false", 429, { "x-should-retry": "false" }, "quota exceeded: rate limit (retry-after-ms=1)", 2],
+  ["an overload still waits despite x-should-retry: false", 529, { "x-should-retry": "false" }, "server_is_overloaded retry-after 0.001", 2],
+] as const) {
+  const calls: Record<string, ProviderCall[]> = {};
+  let attempts = 0;
+  const runtime = await createRuntime({
+    verdict(model, options) {
+      attempts++;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(async () => {
+        await options?.onResponse?.(attempts === 1 ? { status, headers } : { status: 200, headers: {} }, model);
+        stream.push(startEvent(model));
+        stream.push(attempts === 1 ? errorEvent(model, failure) : doneEvent(model));
+        stream.end();
+      });
+      return stream;
+    },
+  }, calls);
+  const model = runtime.getModel("verdict", "verdict-model")!;
+  state.waitingEnabled = true;
+  __setNonRetryableTuningForTests(3, 0);
+  const release = installModelRuntimeInterception();
+  const events = await collect(runtime.streamSimple(model, context));
+  const terminal = events.at(-1);
+  ok(label, attempts === expectedAttempts
+    && (expectedAttempts === 1
+      ? terminal?.type === "error" && terminal.error.errorMessage === failure
+      : terminal?.type === "done"),
+  `attempts=${attempts}, terminal=${JSON.stringify(terminal)}`);
+  release();
+}
+{
+  const calls: Record<string, ProviderCall[]> = {};
+  let attempts = 0;
+  const runtime = await createRuntime({
+    superseded(model, options) {
+      attempts++;
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(async () => {
+        // The provider client got past the refused response by itself; the
+        // failure that ends the attempt belongs to the later successful one.
+        if (attempts === 1) await options?.onResponse?.({ status: 401, headers: { "x-should-retry": "false" } }, model);
+        await options?.onResponse?.({ status: 200, headers: {} }, model);
+        stream.push(startEvent(model));
+        stream.push(attempts === 1 ? errorEvent(model, "Internal server error") : doneEvent(model));
+        stream.end();
+      });
+      return stream;
+    },
+  }, calls);
+  const model = runtime.getModel("superseded", "superseded-model")!;
+  __setNonRetryableTuningForTests(3, 0);
+  const release = installModelRuntimeInterception();
+  const events = await collect(runtime.streamSimple(model, context));
+  ok("a later successful response supersedes x-should-retry: false", attempts === 2 && events.at(-1)?.type === "done", `attempts=${attempts}`);
+  release();
+}
+for (const [label, headers, expectedAttempts] of [
+  ["a thrown provider error with x-should-retry: false is not retried", { "x-should-retry": "false" }, 1],
+  ["a thrown provider error reads x-should-retry from Headers", new Headers({ "x-should-retry": "false" }), 1],
+  ["a thrown provider error without the header is retried", {}, 3],
+] as const) {
+  let attempts = 0;
+  __setNonRetryableTuningForTests(3, 0);
+  const events = await collect(streamWithLimitsRetry({} as ModelRuntime, (() => {
+    attempts++;
+    // The shape of the Anthropic and OpenAI SDKs' APIError.
+    throw Object.assign(new Error("permission denied"), { status: 403, headers });
+  }) as RuntimeStreamSimpleFn, { provider: "thrown", id: "thrown-model", api: "openai-responses" } as Model<Api>, context));
+  const terminal = events.at(-1);
+  ok(label, attempts === expectedAttempts && terminal?.type === "error" && terminal.error.errorMessage?.includes("permission denied") === true,
+    `attempts=${attempts}, terminal=${JSON.stringify(terminal)}`);
+}
 __setNonRetryableTuningForTests(1_000_000, 5_000);
 
 section("Non-transient provider usage limits");
@@ -1320,6 +1400,7 @@ section("installed OpenAI provider HTTP integration");
 {
   let requests = 0;
   let providerStatuses = [429, 500, 200];
+  let refusal: Record<string, string> | undefined;
   const server = createServer((request, response) => {
     if (request.url === "/unrelated") {
       response.writeHead(503, { "content-type": "text/plain", "retry-after": "120" });
@@ -1328,6 +1409,11 @@ section("installed OpenAI provider HTTP integration");
     }
     requests++;
     const status = providerStatuses[requests - 1] ?? 200;
+    if (status >= 400 && refusal) {
+      response.writeHead(status, { "content-type": "application/json", ...refusal });
+      response.end(JSON.stringify({ error: { message: "this key may not use the model", type: "permission_error" } }));
+      return;
+    }
     if (status >= 400) {
       response.writeHead(status, { "content-type": "application/json", "retry-after": "0.001" });
       response.end(JSON.stringify({ error: { message: status === 400 ? "context_length_exceeded" : status === 429 ? "limited" : "overloaded", type: status === 429 ? "rate_limit_error" : "server_error" } }));
@@ -1402,6 +1488,22 @@ section("installed OpenAI provider HTTP integration");
       requests === 1 && overflowResponses.join(",") === "400"
       && overflowTerminal?.type === "error" && Boolean(overflowTerminal.error.errorMessage?.includes("context_length_exceeded")),
       `requests=${requests}, terminal=${JSON.stringify(overflowTerminal)}`);
+
+    __setNonRetryableTuningForTests(3, 0);
+    for (const [label, headers, expectedRequests] of [
+      ["a real HTTP 403 with x-should-retry: false is sent once", { "x-should-retry": "false" }, 1],
+      ["a real HTTP 403 without the header keeps the retry-all policy", {}, 2],
+    ] as const) {
+      requests = 0;
+      providerStatuses = [403, 200];
+      refusal = headers;
+      const refusalEvents = await collect(runtime.streamSimple(model, context, { maxRetries: 0, signal: AbortSignal.timeout(30_000) }));
+      const refusalTerminal = refusalEvents.at(-1);
+      ok(label, requests === expectedRequests && refusalTerminal?.type === (expectedRequests === 1 ? "error" : "done"),
+        `requests=${requests}, terminal=${JSON.stringify(refusalTerminal)}`);
+    }
+    refusal = undefined;
+    __setNonRetryableTuningForTests(1_000_000, 5_000);
 
     requests = 0;
     providerStatuses = [429, 200];
